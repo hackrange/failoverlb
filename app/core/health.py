@@ -82,6 +82,12 @@ class HealthChecker:
         # handshake every time and the connection pool would never do anything.
         self._client = None
 
+        # The same again for pools that asked for the certificate to be
+        # checked.  httpx fixes verification when the client is built and takes
+        # no per request switch, so there is one client per CA file, made the
+        # first time a pool needs it.  "" is the system list.
+        self._verify_clients = {}
+
     async def start(self):
         self._running = True
 
@@ -102,6 +108,42 @@ class HealthChecker:
             task.cancel()
         if self._client:
             await self._client.aclose()
+        for client in self._verify_clients.values():
+            await client.aclose()
+        self._verify_clients = {}
+
+    def _client_for(self, pool):
+        """
+        The client to check this pool with.
+
+        Verification used to be handed to httpx as a request extension, which
+        it ignores, so ticking the box did nothing and every check went out
+        unverified.  It has to be a property of the client.
+        """
+        if not pool.health_check_verify_tls:
+            return self._client
+
+        ca_file = (getattr(pool, "backend_tls_ca", None) or "").strip()
+        client = self._verify_clients.get(ca_file)
+        if client is None:
+            try:
+                context = ssl.create_default_context(cafile=ca_file or None)
+            except (OSError, ssl.SSLError) as exc:
+                # The CA file is a path on the nginx host and may not exist
+                # where the manager runs.  Fall back to the system list rather
+                # than not verifying at all: that fails closed for a private
+                # CA, and the check detail says why.
+                log.warning("cannot load CA file %s for health checks (%s), "
+                            "using the system list", ca_file, exc)
+                context = ssl.create_default_context()
+            client = httpx.AsyncClient(
+                verify=context,
+                timeout=httpx.Timeout(10.0),
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
+            self._verify_clients[ca_file] = client
+        return client
 
     # =========================================================================
     # The main loop
@@ -229,7 +271,7 @@ class HealthChecker:
         # "unrecognized name", and a perfectly healthy pool is marked down.
         # Send the same name nginx will send for real traffic, falling back to
         # the Host header when the pool has no name of its own.
-        extensions = {"verify": pool.health_check_verify_tls}
+        extensions = {}
         sni_name = backend_name or host_header
         if scheme == "https" and sni_name:
             extensions["sni_hostname"] = sni_name
@@ -246,7 +288,7 @@ class HealthChecker:
                 headers[pool.token_header or "X-Fleet-Token"] = token
 
         try:
-            response = await self._client.request(
+            response = await self._client_for(pool).request(
                 pool.health_check_method or "GET",
                 url,
                 headers=headers,
