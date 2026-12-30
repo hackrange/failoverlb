@@ -214,8 +214,25 @@ class HealthChecker:
         # by name will hand back the wrong one, or a 404, if we do not tell it
         # which site we are asking about.  Then the health check says the
         # backend is down when it is perfectly fine.
-        if pool.health_check_host_header:
-            headers["Host"] = pool.health_check_host_header
+        backend_name = (pool.backend_name or "").strip()
+        host_header = (pool.health_check_host_header or "").strip()
+        if host_header:
+            headers["Host"] = host_header
+        elif backend_name and getattr(pool, "backend_kind", "servers") == "site":
+            # Real traffic to a "somebody else's site" pool goes out with the
+            # backend's own name as Host, so the check asks the same way.
+            headers["Host"] = backend_name
+
+        # SNI.  The url is built from the member's address, and for a bare IP
+        # that means no server name goes on the wire at all.  A backend that
+        # picks its certificate by name then refuses the handshake with
+        # "unrecognized name", and a perfectly healthy pool is marked down.
+        # Send the same name nginx will send for real traffic, falling back to
+        # the Host header when the pool has no name of its own.
+        extensions = {"verify": pool.health_check_verify_tls}
+        sni_name = backend_name or host_header
+        if scheme == "https" and sni_name:
+            extensions["sni_hostname"] = sni_name
 
         headers["User-Agent"] = "nginx-fleet-manager/health-check"
 
@@ -234,7 +251,7 @@ class HealthChecker:
                 url,
                 headers=headers,
                 timeout=pool.health_check_timeout,
-                extensions={"verify": pool.health_check_verify_tls},
+                extensions=extensions,
             )
         except httpx.TimeoutException:
             return False, f"no answer within {pool.health_check_timeout}s"
